@@ -136,16 +136,70 @@ def truncate(table: str) -> None:
 
 # ── SELECT ────────────────────────────────────────────────────────────
 
+def _compute_aggregate(func: str, agg_col: str | None,
+                       group_rows: list[list[str]],
+                       col_names: list[str],
+                       col_types: dict[str, str]):
+    """Compute a single aggregate value over *group_rows*.
+
+    Returns an int, float, or the string "NULL".
+    """
+    if func == "COUNT" and agg_col is None:
+        return len(group_rows)
+
+    if agg_col not in col_names:
+        return "NULL"
+
+    a_idx = col_names.index(agg_col)
+    a_type = col_types.get(agg_col, "STRING")
+    is_num = a_type in ("INT", "FLOAT", "BIGINT")
+
+    if is_num:
+        values = [float(r[a_idx]) for r in group_rows
+                  if a_idx < len(r) and r[a_idx] != "NULL"]
+    else:
+        values = [r[a_idx] for r in group_rows
+                  if a_idx < len(r) and r[a_idx] != "NULL"]
+
+    if not values:
+        return "NULL"
+
+    if func == "COUNT":
+        return len(values)
+    if func == "SUM":
+        result = sum(values)
+        if isinstance(result, float) and result == int(result):
+            return int(result)
+        return result
+    if func == "AVG":
+        return sum(values) / len(values)
+    if func == "MIN":
+        result = min(values)
+        if is_num and isinstance(result, float) and result == int(result):
+            return int(result)
+        return result
+    if func == "MAX":
+        result = max(values)
+        if is_num and isinstance(result, float) and result == int(result):
+            return int(result)
+        return result
+    return "NULL"
+
+
 def select(table: str, columns: str | list[str] = "*",
            where_conditions: list[dict] | None = None,
            order_by: dict | None = None,
-           aggregates: list[dict] | None = None) -> None:
+           aggregates: list[dict] | dict | None = None) -> None:
     """Read and display rows from data/<table>.tbl in aligned format.
 
     columns can be "*" (all) or a list of column names to project.
     where_conditions is a list of {column, operator, value, logic} dicts.
     order_by is {column, direction} with direction 'ASC' or 'DESC'.
-    aggregates is a list of {function, column} for COUNT/SUM/AVG/MIN/MAX.
+    aggregates may be:
+        - a list of {function, column} dicts  (simple aggregate, no GROUP BY)
+        - a dict with keys functions, group_by, having, select_columns
+          (GROUP BY mode — packed by the parser)
+        - None  (normal SELECT)
     Supported operators: = != > < >= <=
     """
     tbl_path = os.path.join(DATA_DIR, f"{table}.tbl")
@@ -160,7 +214,7 @@ def select(table: str, columns: str | list[str] = "*",
     col_names = [name for name, _ in meta_columns] if meta_columns else []
     col_types = {name: ctype.upper() for name, ctype in meta_columns}
 
-    # ── Resolve WHERE conditions (shared by aggregate and normal paths) ──
+    # ── Resolve WHERE conditions (shared by all paths) ──
     resolved_conditions: list[dict] = []
     if where_conditions:
         for cond in where_conditions:
@@ -185,9 +239,268 @@ def select(table: str, columns: str | list[str] = "*",
             resolved_conditions.append({"index": w_idx, "operator": wo, "value": clean_v, "type": w_type, "column": wc, "logic": cond.get("logic")})
 
     # ══════════════════════════════════════════════════════════════════
-    # AGGREGATE PATH — skip column projection, handle early, return
+    # GROUP BY PATH
     # ══════════════════════════════════════════════════════════════════
-    if aggregates:
+    if isinstance(aggregates, dict):
+        agg_functions: list[dict] = aggregates.get("functions", [])
+        group_by_cols: list[str] = aggregates.get("group_by", [])
+        having: dict | None = aggregates.get("having")
+        select_cols: list[str] = aggregates.get("select_columns", [])
+
+        if config.is_debug():
+            print()
+            print("➤ STORAGE ENGINE")
+            print(f"   └─ Open File       : {DATA_DIR}/{table}.tbl")
+            print("   └─ Mode            : Read (GROUP BY)")
+
+        # Validate GROUP BY columns exist
+        for gc in group_by_cols:
+            if gc not in col_names:
+                print(f"ERROR: Column '{gc}' does not exist.")
+                return
+
+        # Validate SELECT columns — each must be in GROUP BY or be an aggregate
+        for sc in select_cols:
+            if sc == "*":
+                print("ERROR: Cannot SELECT * with GROUP BY.")
+                return
+            if sc not in group_by_cols:
+                print(f"ERROR: Column '{sc}' must appear in GROUP BY or be aggregated.")
+                return
+
+        # Validate aggregate columns exist
+        for agg in agg_functions:
+            ac = agg["column"]
+            if ac is not None and ac not in col_names:
+                print(f"ERROR: Column '{ac}' does not exist.")
+                return
+            a_type = col_types.get(ac, "STRING") if ac else "INT"
+            is_num = a_type in ("INT", "FLOAT", "BIGINT")
+            if agg["function"] in ("SUM", "AVG") and ac is not None and not is_num:
+                print(f"ERROR: {agg['function']} requires a numeric column.")
+                return
+
+        # 1. Load all rows
+        all_rows: list[list[str]] = []
+        with open(tbl_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    all_rows.append(line.split(","))
+
+        # 2. Apply WHERE filtering
+        if resolved_conditions:
+            rows = [r for r in all_rows if _match_all(r, resolved_conditions)]
+        else:
+            rows = all_rows
+
+        if config.is_debug() and resolved_conditions:
+            print()
+            print("➤ FILTER")
+            print("   └─ Conditions      :")
+            for rc in resolved_conditions:
+                print(f"        {rc['column']} {rc['operator']} {rc['value']}")
+            print(f"   └─ Matching Rows   : {len(rows)}")
+
+        # 3. Group rows by GROUP BY columns
+        gb_indices = [col_names.index(gc) for gc in group_by_cols]
+        groups: dict[tuple, list[list[str]]] = {}
+        for row in rows:
+            key = tuple(row[idx] if idx < len(row) else "NULL" for idx in gb_indices)
+            groups.setdefault(key, []).append(row)
+
+        if config.is_debug():
+            print()
+            print("➤ GROUP BY")
+            print(f"   └─ Columns         : {', '.join(group_by_cols)}")
+            print(f"   └─ Groups Found    : {len(groups)}")
+
+        # 4. Compute aggregates per group and build result rows
+        # Header: select_cols first, then aggregate labels
+        # Use aliases for display when present
+        agg_aliases: dict[str, str] = aggregates.get("aliases", {})
+        # Reverse alias map: original_label → alias
+        alias_rev: dict[str, str] = {v: k for k, v in agg_aliases.items()}
+
+        headers: list[str] = list(select_cols)
+        # Also build internal_headers (canonical names for ORDER BY lookup)
+        internal_headers: list[str] = list(select_cols)
+        for agg in agg_functions:
+            cd = agg["column"] if agg["column"] is not None else "*"
+            canon = f"{agg['function']}({cd})"
+            internal_headers.append(canon)
+            if agg.get("alias"):
+                headers.append(agg["alias"])
+            else:
+                headers.append(canon)
+
+        result_rows: list[list[str]] = []
+        for key, group_rows in groups.items():
+            result_row: list[str] = []
+            # Group-by column values
+            for v in key:
+                result_row.append(v)
+            # Aggregate values
+            for agg in agg_functions:
+                val = _compute_aggregate(
+                    agg["function"], agg["column"],
+                    group_rows, col_names, col_types,
+                )
+                result_row.append(str(val))
+            result_rows.append(result_row)
+
+        if config.is_debug():
+            for key, group_rows in groups.items():
+                print(f"   └─ Group {key}  : {len(group_rows)} row(s)")
+
+        # 5. Apply HAVING filter
+        if having:
+            h_func = having["function"]
+            h_col = having["column"]
+            h_op = having["operator"]
+            h_val = having["value"]
+
+            filtered_rows: list[list[str]] = []
+            for key, result_row in zip(groups.keys(), result_rows):
+                group_rows = groups[key]
+                h_result = _compute_aggregate(
+                    h_func, h_col, group_rows, col_names, col_types,
+                )
+                # Compare aggregate result against HAVING value
+                try:
+                    a = float(h_result) if h_result != "NULL" else None
+                    b = float(h_val)
+                except (ValueError, TypeError):
+                    a, b = None, None
+
+                passed = False
+                if a is not None and b is not None:
+                    if h_op == "=":
+                        passed = a == b
+                    elif h_op == "!=":
+                        passed = a != b
+                    elif h_op == ">":
+                        passed = a > b
+                    elif h_op == "<":
+                        passed = a < b
+                    elif h_op == ">=":
+                        passed = a >= b
+                    elif h_op == "<=":
+                        passed = a <= b
+
+                if passed:
+                    filtered_rows.append(result_row)
+
+            result_rows = filtered_rows
+
+            if config.is_debug():
+                cd = h_col if h_col is not None else "*"
+                print()
+                print("➤ HAVING")
+                print(f"   └─ Condition       : {h_func}({cd}) {h_op} {h_val}")
+                print(f"   └─ Groups Remaining: {len(result_rows)}")
+
+        # 6. Apply ORDER BY on grouped results (multi-column)
+        if order_by:
+            ob_list = order_by if isinstance(order_by, list) else [order_by]
+
+            # Resolve each ORDER BY entry to an index + numeric flag
+            sort_specs: list[tuple[int, bool, bool]] = []  # (idx, reverse, is_numeric)
+            for ob_entry in ob_list:
+                ob_val = ob_entry.get("value") or ob_entry.get("column", "")
+                ob_dir = ob_entry.get("direction", "ASC")
+                reverse = ob_dir == "DESC"
+
+                # Try display headers first (alias or canon)
+                if ob_val in headers:
+                    ob_idx = headers.index(ob_val)
+                elif ob_val in internal_headers:
+                    ob_idx = internal_headers.index(ob_val)
+                elif ob_val in agg_aliases:
+                    # ob_val is an alias → look up display header
+                    if ob_val in headers:
+                        ob_idx = headers.index(ob_val)
+                    else:
+                        canon = agg_aliases[ob_val]
+                        if canon in internal_headers:
+                            ob_idx = internal_headers.index(canon)
+                        else:
+                            print(f"ERROR: Column or alias '{ob_val}' does not exist in result set.")
+                            return
+                else:
+                    print(f"ERROR: Column or alias '{ob_val}' does not exist in result set.")
+                    return
+
+                # Determine if numeric
+                canon_name = internal_headers[ob_idx]
+                if canon_name in col_types:
+                    is_numeric = col_types[canon_name] in ("INT", "FLOAT", "BIGINT")
+                elif "(" in canon_name:
+                    is_numeric = True  # aggregate results are numeric
+                else:
+                    is_numeric = False
+
+                sort_specs.append((ob_idx, reverse, is_numeric))
+
+            # Stable sort: apply from last key to first
+            for ob_idx, reverse, is_numeric in reversed(sort_specs):
+                if is_numeric:
+                    result_rows.sort(
+                        key=lambda r, _i=ob_idx: (
+                            1 if r[_i] == "NULL" else 0,
+                            float(r[_i]) if r[_i] != "NULL" else 0.0,
+                        ),
+                        reverse=reverse,
+                    )
+                else:
+                    result_rows.sort(
+                        key=lambda r, _i=ob_idx: (
+                            1 if r[_i] == "NULL" else 0,
+                            r[_i] if r[_i] != "NULL" else "",
+                        ),
+                        reverse=reverse,
+                    )
+
+            if config.is_debug():
+                print()
+                print("➤ ORDER BY")
+                for ob_entry in ob_list:
+                    ob_val = ob_entry.get("value") or ob_entry.get("column", "")
+                    ob_dir = ob_entry.get("direction", "ASC")
+                    print(f"   └─ Column          : {ob_val}")
+                    print(f"   └─ Direction       : {ob_dir}")
+
+        # 7. Print formatted grouped table
+        if not result_rows:
+            print("No rows found.")
+            return
+
+        num_cols = len(headers)
+        widths = [len(h) for h in headers]
+        for row in result_rows:
+            for ci in range(num_cols):
+                val = row[ci] if ci < len(row) else ""
+                widths[ci] = max(widths[ci], len(val))
+
+        header_line = " | ".join(headers[ci].ljust(widths[ci]) for ci in range(num_cols))
+        separator = "-" * len(header_line)
+
+        print()
+        print(header_line)
+        print(separator)
+        for row in result_rows:
+            line = " | ".join(
+                (row[ci] if ci < len(row) else "").ljust(widths[ci])
+                for ci in range(num_cols)
+            )
+            print(line)
+        print()
+        return
+
+    # ══════════════════════════════════════════════════════════════════
+    # SIMPLE AGGREGATE PATH (no GROUP BY) — backward-compatible list
+    # ══════════════════════════════════════════════════════════════════
+    if isinstance(aggregates, list) and aggregates:
         if config.is_debug():
             print()
             print("➤ STORAGE ENGINE")
@@ -332,39 +645,53 @@ def select(table: str, columns: str | list[str] = "*",
             print(f"        {rc['column']} {rc['operator']} {rc['value']}")
         print(f"   └─ Matching Rows   : {len(rows)}")
 
-    # ── ORDER BY ──
+    # ── ORDER BY (multi-column) ──
     if order_by:
-        ob_col = order_by["column"]
-        ob_dir = order_by.get("direction", "ASC")
-        if ob_col not in col_names:
-            print(f"ERROR: Column '{ob_col}' does not exist.")
-            return
-        ob_idx = col_names.index(ob_col)
-        ob_type = col_types.get(ob_col, "STRING")
-        is_numeric = ob_type in ("INT", "FLOAT")
-        reverse = ob_dir == "DESC"
-        if is_numeric:
-            rows.sort(
-                key=lambda r: (
-                    1 if (ob_idx >= len(r) or r[ob_idx] == "NULL") else 0,
-                    float(r[ob_idx]) if (ob_idx < len(r) and r[ob_idx] != "NULL") else 0.0
-                ),
-                reverse=reverse,
-            )
-        else:
-            rows.sort(
-                key=lambda r: (
-                    1 if (ob_idx >= len(r) or r[ob_idx] == "NULL") else 0,
-                    r[ob_idx] if (ob_idx < len(r) and r[ob_idx] != "NULL") else ""
-                ),
-                reverse=reverse,
-            )
+        ob_list = order_by if isinstance(order_by, list) else [order_by]
+
+        sort_specs: list[tuple[int, bool, bool]] = []  # (idx, reverse, is_numeric)
+        for ob_entry in ob_list:
+            ob_col = ob_entry.get("value") or ob_entry.get("column", "")
+            ob_dir = ob_entry.get("direction", "ASC")
+            if ob_col not in col_names:
+                print(f"ERROR: Column '{ob_col}' does not exist.")
+                return
+            ob_idx = col_names.index(ob_col)
+            ob_type = col_types.get(ob_col, "STRING")
+            is_numeric = ob_type in ("INT", "FLOAT", "BIGINT")
+            reverse = ob_dir == "DESC"
+            sort_specs.append((ob_idx, reverse, is_numeric))
+
+        # Stable sort: apply from last key to first
+        for ob_idx, reverse, is_numeric in reversed(sort_specs):
+            if is_numeric:
+                rows.sort(
+                    key=lambda r, _i=ob_idx: (
+                        1 if (_i >= len(r) or r[_i] == "NULL") else 0,
+                        float(r[_i]) if (_i < len(r) and r[_i] != "NULL") else 0.0
+                    ),
+                    reverse=reverse,
+                )
+            else:
+                rows.sort(
+                    key=lambda r, _i=ob_idx: (
+                        1 if (_i >= len(r) or r[_i] == "NULL") else 0,
+                        r[_i] if (_i < len(r) and r[_i] != "NULL") else ""
+                    ),
+                    reverse=reverse,
+                )
+
         if config.is_debug():
             print()
             print("➤ ORDER BY")
-            print(f"   └─ Column          : {ob_col}")
-            print(f"   └─ Direction       : {ob_dir}")
-            print(f"   └─ Type            : {'Numeric' if is_numeric else 'Lexicographic'}")
+            for ob_entry in ob_list:
+                ob_col = ob_entry.get("value") or ob_entry.get("column", "")
+                ob_dir = ob_entry.get("direction", "ASC")
+                is_numeric = col_types.get(ob_col, "STRING") in ("INT", "FLOAT", "BIGINT")
+                print(f"   └─ Column          : {ob_col}")
+                print(f"   └─ Direction       : {ob_dir}")
+                print(f"   └─ Type            : {'Numeric' if is_numeric else 'Lexicographic'}")
+
 
     # ── No results ──
     if not rows:
@@ -422,10 +749,10 @@ def _match_all(row: list[str], conditions: list[dict]) -> bool:
 def _compare(row_val: str, operator: str, target: str, col_type: str) -> bool:
     """Compare row_val against target using the given operator.
 
-    For INT / FLOAT columns, values are cast before comparison.
+    For INT / FLOAT / BIGINT columns, values are cast before comparison.
     For STRING / VARCHAR columns, only = and != are allowed (caller must guard).
     """
-    if col_type in ("INT", "FLOAT"):
+    if col_type in ("INT", "FLOAT", "BIGINT"):
         try:
             a = float(row_val)
             b = float(target)

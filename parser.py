@@ -382,7 +382,8 @@ def _parse_drop(tokens: list[str]) -> dict:
 # ── SELECT ────────────────────────────────────────────────────────────
 
 def _parse_select(tokens: list[str]) -> dict:
-    """SELECT <cols|*|AGGREGATE(col)> FROM <table> [WHERE ...] [ORDER BY ...] ;"""
+    """SELECT <cols|*|AGGREGATE(col) [AS alias]> FROM <table>
+       [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] ;"""
 
     # Strip trailing semicolon if present
     if tokens and tokens[-1] == ";":
@@ -392,20 +393,20 @@ def _parse_select(tokens: list[str]) -> dict:
     if len(tokens) < 4:
         raise ValueError("Incomplete SELECT statement.")
 
-    # ── Check for aggregate functions ──
     _AGG_FUNCS = ("COUNT", "SUM", "AVG", "MIN", "MAX")
     aggregates: list[dict] = []
+    select_columns: list[str] = []          # non-aggregate columns
+    aliases: dict[str, str] = {}            # alias → original name / agg label
 
-    # Scan tokens between SELECT and FROM for FUNC( col ) patterns
+    # ── Phase 1: Scan SELECT list (between SELECT and FROM) ──
     i = 1
     while i < len(tokens):
         if tokens[i].upper() == "FROM":
             break
-        # Skip commas between aggregates
         if tokens[i] == ",":
             i += 1
             continue
-        # Check for FUNC ( col/star )
+        # Aggregate: FUNC ( col/star ) [AS alias]
         if (tokens[i].upper() in _AGG_FUNCS
                 and i + 3 < len(tokens)
                 and tokens[i + 1] == "("
@@ -416,68 +417,166 @@ def _parse_select(tokens: list[str]) -> dict:
                 if func_name != "COUNT":
                     raise ValueError(f"{func_name}(*) is not supported. Specify a column.")
                 agg_column = None
-            aggregates.append({"function": func_name, "column": agg_column})
-            i += 4   # past FUNC ( col )
+            agg_entry: dict = {"function": func_name, "column": agg_column}
+            i += 4
+            # Check for AS alias
+            if i < len(tokens) and tokens[i].upper() == "AS":
+                if i + 1 >= len(tokens) or tokens[i + 1].upper() == "FROM":
+                    raise ValueError("Expected alias after 'AS'.")
+                alias = tokens[i + 1]
+                agg_entry["alias"] = alias
+                cd = agg_column if agg_column is not None else "*"
+                aliases[alias] = f"{func_name}({cd})"
+                i += 2
+            else:
+                agg_entry["alias"] = None
+            aggregates.append(agg_entry)
             continue
-        # Not an aggregate token — stop scanning
-        break
+        # Regular column [AS alias] or *
+        col_name = tokens[i]
+        i += 1
+        if col_name != "*" and i < len(tokens) and tokens[i].upper() == "AS":
+            if i + 1 >= len(tokens) or tokens[i + 1].upper() == "FROM":
+                raise ValueError("Expected alias after 'AS'.")
+            alias = tokens[i + 1]
+            aliases[alias] = col_name
+            i += 2
+        select_columns.append(col_name)
 
-    # If aggregates were found, rewrite token stream for FROM detection
-    if aggregates:
-        # Find FROM in the original tokens
-        from_pos = None
-        for j in range(i, len(tokens)):
-            if tokens[j].upper() == "FROM":
-                from_pos = j
-                break
-        if from_pos is None:
-            raise ValueError("Expected 'FROM' in SELECT statement.")
-        tokens = [tokens[0], "*"] + tokens[from_pos:]
-
-    # ── Collect column tokens until FROM ──
-    col_tokens: list[str] = []
-    from_index = None
-    for i in range(1, len(tokens)):
-        if tokens[i].upper() == "FROM":
-            from_index = i
-            break
-        col_tokens.append(tokens[i])
-
-    if from_index is None:
+    from_index = i
+    if from_index >= len(tokens) or tokens[from_index].upper() != "FROM":
         raise ValueError("Expected 'FROM' in SELECT statement.")
 
-    if not col_tokens:
+    if not select_columns and not aggregates:
         raise ValueError("Expected column list or '*' after 'SELECT'.")
 
-    # Determine selected_columns
-    if col_tokens == ["*"]:
+    if from_index + 1 >= len(tokens):
+        raise ValueError("Expected table name after 'FROM'.")
+
+    # Determine selected_columns for AST
+    if select_columns == ["*"]:
         selected_columns = "*"
+    elif select_columns:
+        selected_columns = select_columns
     else:
-        selected_columns = [t for t in col_tokens if t != ","]
+        selected_columns = "*"              # aggregates only → no projection
 
-    table = tokens[from_index + 1]  # preserve original case
+    table = tokens[from_index + 1]          # preserve original case
 
-    # Optional WHERE clause: WHERE <col> <op> <val> [AND|OR ...]
+    # ── Phase 2: Parse optional clauses after FROM <table> ──
+    next_pos = from_index + 2
+
+    # Optional WHERE
     where_conditions: list[dict] = []
-    rest_start = from_index + 2
-    next_pos = rest_start                    # tracks where ORDER BY may begin
-    if rest_start < len(tokens) and tokens[rest_start].upper() == "WHERE":
-        where_conditions, next_pos = _parse_where_conditions(tokens, rest_start + 1)
-    elif rest_start < len(tokens) and tokens[rest_start].upper() != "ORDER":
-        raise ValueError(f"Expected 'WHERE', 'ORDER', or ';', got '{tokens[rest_start]}'.")
+    if next_pos < len(tokens) and tokens[next_pos].upper() == "WHERE":
+        where_conditions, next_pos = _parse_where_conditions(tokens, next_pos + 1)
 
-    # Optional ORDER BY column [ASC|DESC]
-    order_by: dict | None = None
+    # Optional GROUP BY col1 [, col2 ...]
+    group_by: list[str] = []
+    if next_pos < len(tokens) and tokens[next_pos].upper() == "GROUP":
+        if next_pos + 1 >= len(tokens) or tokens[next_pos + 1].upper() != "BY":
+            raise ValueError("Expected 'BY' after 'GROUP'.")
+        next_pos += 2
+        while next_pos < len(tokens):
+            kw = tokens[next_pos].upper()
+            if kw in ("HAVING", "ORDER"):
+                break
+            if tokens[next_pos] == ",":
+                next_pos += 1
+                continue
+            group_by.append(tokens[next_pos])
+            next_pos += 1
+        if not group_by:
+            raise ValueError("Expected column name(s) after 'GROUP BY'.")
+
+    # Optional HAVING aggregate_condition
+    having: dict | None = None
+    if next_pos < len(tokens) and tokens[next_pos].upper() == "HAVING":
+        next_pos += 1
+        if (next_pos < len(tokens)
+                and tokens[next_pos].upper() in _AGG_FUNCS
+                and next_pos + 3 < len(tokens)
+                and tokens[next_pos + 1] == "("
+                and tokens[next_pos + 3] == ")"):
+            h_func = tokens[next_pos].upper()
+            h_col = tokens[next_pos + 2]
+            if h_col == "*":
+                h_col = None
+            next_pos += 4
+            if next_pos + 1 >= len(tokens):
+                raise ValueError("Incomplete HAVING clause — expected operator and value.")
+            h_op = tokens[next_pos]
+            if h_op not in _VALID_OPS:
+                raise ValueError(f"Unsupported operator in HAVING: {h_op}")
+            h_val = tokens[next_pos + 1]
+            having = {
+                "function": h_func,
+                "column": h_col,
+                "operator": h_op,
+                "value": h_val,
+            }
+            next_pos += 2
+        else:
+            raise ValueError("Invalid HAVING clause — expected aggregate function.")
+
+    # Optional ORDER BY — supports multiple comma-separated items
+    # Each item: column|alias|FUNC(col) [ASC|DESC]
+    order_by: list[dict] | None = None
     if next_pos < len(tokens) and tokens[next_pos].upper() == "ORDER":
         if next_pos + 1 >= len(tokens) or tokens[next_pos + 1].upper() != "BY":
             raise ValueError("Expected 'BY' after 'ORDER'.")
         if next_pos + 2 >= len(tokens):
             raise ValueError("Expected column name after 'ORDER BY'.")
-        ob_column = tokens[next_pos + 2]
-        ob_direction = "ASC"
-        if next_pos + 3 < len(tokens) and tokens[next_pos + 3].upper() in ("ASC", "DESC"):
-            ob_direction = tokens[next_pos + 3].upper()
-        order_by = {"column": ob_column, "direction": ob_direction}
+        next_pos += 2
+        order_by = []
+        while next_pos < len(tokens):
+            if tokens[next_pos] == ",":
+                next_pos += 1
+                continue
+            # Check for aggregate expression: FUNC ( col ) [ASC|DESC]
+            if (tokens[next_pos].upper() in _AGG_FUNCS
+                    and next_pos + 3 < len(tokens)
+                    and tokens[next_pos + 1] == "("
+                    and tokens[next_pos + 3] == ")"):
+                ob_func = tokens[next_pos].upper()
+                ob_agg_col = tokens[next_pos + 2]
+                if ob_agg_col == "*":
+                    ob_agg_col = None
+                cd = ob_agg_col if ob_agg_col is not None else "*"
+                ob_value = f"{ob_func}({cd})"
+                next_pos += 4
+                ob_direction = "ASC"
+                if next_pos < len(tokens) and tokens[next_pos].upper() in ("ASC", "DESC"):
+                    ob_direction = tokens[next_pos].upper()
+                    next_pos += 1
+                order_by.append({"value": ob_value, "direction": ob_direction})
+            else:
+                # Simple column or alias
+                ob_value = tokens[next_pos]
+                next_pos += 1
+                ob_direction = "ASC"
+                if next_pos < len(tokens) and tokens[next_pos].upper() in ("ASC", "DESC"):
+                    ob_direction = tokens[next_pos].upper()
+                    next_pos += 1
+                order_by.append({"value": ob_value, "direction": ob_direction})
+        if not order_by:
+            raise ValueError("Expected column/alias after 'ORDER BY'.")
+
+    # ── Build aggregates payload for AST ──
+    # When GROUP BY is present, pack everything into a dict so the
+    # storage engine can unpack it without executor changes.
+    if group_by:
+        ast_aggregates: dict | list | None = {
+            "functions": aggregates,
+            "group_by": group_by,
+            "having": having,
+            "select_columns": select_columns,
+            "aliases": aliases,
+        }
+    elif aggregates:
+        ast_aggregates = aggregates          # backward-compatible list
+    else:
+        ast_aggregates = None
 
     ast = {
         "type": "SELECT",
@@ -485,7 +584,7 @@ def _parse_select(tokens: list[str]) -> dict:
         "columns": selected_columns,
         "where_conditions": where_conditions,
         "order_by": order_by,
-        "aggregates": aggregates if aggregates else None,
+        "aggregates": ast_aggregates,
     }
 
     if config.is_debug():
@@ -493,7 +592,18 @@ def _parse_select(tokens: list[str]) -> dict:
         print("➤ PARSER")
         print(f"   └─ Operation Type : {ast['type']}")
         print(f"   └─ Target Table   : {ast['table']}")
-        if aggregates:
+        if group_by and (aggregates or select_columns):
+            parts = []
+            for sc in select_columns:
+                parts.append(sc)
+            for agg in aggregates:
+                cd = agg['column'] if agg['column'] is not None else '*'
+                label = f"{agg['function']}({cd})"
+                if agg.get('alias'):
+                    label += f" AS {agg['alias']}"
+                parts.append(label)
+            print(f"   └─ Select         : {', '.join(parts)}")
+        elif aggregates:
             parts = []
             for agg in aggregates:
                 cd = agg['column'] if agg['column'] is not None else '*'
@@ -507,8 +617,16 @@ def _parse_select(tokens: list[str]) -> dict:
             for cond in where_conditions:
                 prefix = f"{cond['logic']} " if cond['logic'] else ""
                 print(f"        {prefix}{cond['column']} {cond['operator']} {cond['value']}")
+        if group_by:
+            print(f"   └─ Group By       : {', '.join(group_by)}")
+        if having:
+            cd = having['column'] if having['column'] is not None else '*'
+            print(f"   └─ Having         : {having['function']}({cd}) {having['operator']} {having['value']}")
         if order_by:
-            print(f"   └─ Order By       : {order_by['column']} {order_by['direction']}")
+            ob_parts = []
+            for ob in order_by:
+                ob_parts.append(f"{ob['value']} {ob['direction']}")
+            print(f"   └─ Order By       : {', '.join(ob_parts)}")
 
     return ast
 
