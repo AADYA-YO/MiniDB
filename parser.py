@@ -14,6 +14,7 @@ def parse(tokens: list[str]) -> dict:
         UPDATE <table> SET <col> = <val> WHERE <col> <op> <val> [AND ...] ;
         DELETE FROM <table> WHERE <col> <op> <val> [AND ...] ;
         TRUNCATE TABLE <table> ;
+        ANALYZE <table> FD <lhs> -> <rhs1>, <rhs2> [FD ...] ;
 
     Returns an AST dict.  Raises ValueError on malformed input.
     """
@@ -38,6 +39,8 @@ def parse(tokens: list[str]) -> dict:
         return _parse_truncate(tokens)
     if command == "ALTER":
         return _parse_alter(tokens)
+    if command == "ANALYZE":
+        return _parse_analyze(tokens)
 
     raise ValueError(f"Unsupported command: {tokens[0]}")
 
@@ -231,21 +234,35 @@ def _parse_where_conditions(tokens: list[str], start: int) -> tuple[list[dict], 
     return conditions, i
 
 
-# ── CREATE TABLE ──────────────────────────────────────────────────────
+# ── CREATE TABLE / CREATE INDEX ─────────────────────────────────────
 
 def _parse_create(tokens: list[str]) -> dict:
+    """Route to CREATE TABLE or CREATE INDEX parser."""
+    # Strip trailing semicolon if present
+    if tokens and tokens[-1] == ";":
+        tokens = tokens[:-1]
+
+    if len(tokens) < 2:
+        raise ValueError("Incomplete CREATE statement.")
+
+    if tokens[1].upper() == "TABLE":
+        return _parse_create_table(tokens)
+    elif tokens[1].upper() == "INDEX":
+        return _parse_create_index(tokens)
+    else:
+        raise ValueError(f"Expected 'TABLE' or 'INDEX' after 'CREATE', got '{tokens[1]}'.")
+
+
+def _parse_create_table(tokens: list[str]) -> dict:
     """CREATE TABLE <table> ( col1 type1, col2 type2, … ) ;"""
 
-    # Strip trailing semicolon if present
+    # Strip trailing semicolon if present (in case called standalone)
     if tokens and tokens[-1] == ";":
         tokens = tokens[:-1]
 
     # Minimum valid: CREATE TABLE t ( c T )  →  7 tokens
     if len(tokens) < 7:
         raise ValueError("Incomplete CREATE TABLE statement.")
-
-    if tokens[1].upper() != "TABLE":
-        raise ValueError(f"Expected 'TABLE' after 'CREATE', got '{tokens[1]}'.")
 
     table = tokens[2]  # preserve original case
 
@@ -308,6 +325,50 @@ def _parse_create(tokens: list[str]) -> dict:
         print("   └─ Columns        :")
         for cname, ctype in columns:
             print(f"       {cname} {ctype}")
+
+    return ast
+
+
+def _parse_create_index(tokens: list[str]) -> dict:
+    """CREATE INDEX ON <table> ( <column> ) ;"""
+
+    # Strip trailing semicolon if present
+    if tokens and tokens[-1] == ";":
+        tokens = tokens[:-1]
+
+    # Minimum valid: CREATE INDEX ON t ( c )  →  7 tokens
+    if len(tokens) < 7:
+        raise ValueError("Incomplete CREATE INDEX statement.")
+
+    if tokens[2].upper() != "ON":
+        raise ValueError(f"Expected 'ON' after 'CREATE INDEX', got '{tokens[2]}'.")
+
+    table = tokens[3]
+
+    if tokens[4] != "(":
+        raise ValueError(f"Expected '(' after table name, got '{tokens[4]}'.")
+
+    if tokens[-1] != ")":
+        raise ValueError(f"Expected ')' at end of CREATE INDEX, got '{tokens[-1]}'.")
+
+    # Get column name
+    if len(tokens) < 6:
+        raise ValueError("Missing column name in CREATE INDEX.")
+
+    column = tokens[5]
+
+    ast = {
+        "type": "CREATE_INDEX",
+        "table": table,
+        "column": column,
+    }
+
+    if config.is_debug():
+        print()
+        print("➤ PARSER")
+        print(f"   └─ Operation Type : {ast['type']}")
+        print(f"   └─ Target Table   : {ast['table']}")
+        print(f"   └─ Target Column  : {ast['column']}")
 
     return ast
 
@@ -840,4 +901,113 @@ def _parse_insert(tokens: list[str]) -> dict:
         for idx, row in enumerate(rows):
             print(f"       Row {idx + 1}: {row}")
 
+    return ast
+
+
+# ── ANALYZE (SCHEMA NORMALIZATION) ────────────────────────────────────
+
+def _parse_analyze(tokens: list[str]) -> dict:
+    """ANALYZE <table> FD <lhs> -> <rhs1>, <rhs2> [FD ...] ;
+    
+    Parses schema analysis with functional dependencies.
+    
+    Example:
+        ANALYZE employees
+        FD id -> name, department
+        FD department -> manager;
+    """
+    
+    # Strip trailing semicolon if present
+    if tokens and tokens[-1] == ";":
+        tokens = tokens[:-1]
+    
+    # Minimum: ANALYZE t FD x -> y  →  6 tokens
+    if len(tokens) < 6:
+        raise ValueError("Incomplete ANALYZE statement.")
+    
+    if tokens[0].upper() != "ANALYZE":
+        raise ValueError(f"Expected 'ANALYZE', got '{tokens[0]}'.")
+    
+    table = tokens[1]
+    
+    # Parse functional dependencies
+    fds: list[tuple[str, list[str]]] = []
+    i = 2
+    
+    while i < len(tokens):
+        # Skip commas between FD definitions
+        if tokens[i] == ",":
+            i += 1
+            continue
+        
+        if tokens[i].upper() != "FD":
+            raise ValueError(f"Expected 'FD' keyword, got '{tokens[i]}'.")
+        i += 1
+        
+        # Expect: lhs -> rhs1, rhs2, ...
+        if i >= len(tokens):
+            raise ValueError("Incomplete FD — expected left-hand side.")
+        
+        # Parse LHS (single attribute or comma-separated list in parentheses)
+        lhs_parts = []
+        
+        # Check if LHS starts with '('
+        if i < len(tokens) and tokens[i] == "(":
+            i += 1  # skip '('
+            while i < len(tokens) and tokens[i] != ")":
+                # Skip commas and collect attribute names only
+                if tokens[i] != ",":
+                    lhs_parts.append(tokens[i])
+                i += 1
+            if i >= len(tokens) or tokens[i] != ")":
+                raise ValueError("Mismatched parentheses in LHS of FD.")
+            i += 1  # skip ')'
+        else:
+            # Single attribute (no parentheses)
+            if i >= len(tokens) or tokens[i] == "->":
+                raise ValueError("Empty left-hand side in FD.")
+            lhs_parts.append(tokens[i])
+            i += 1
+        
+        if not lhs_parts:
+            raise ValueError("Empty left-hand side in FD.")
+        
+        lhs = ",".join(lhs_parts)
+        
+        if i >= len(tokens) or tokens[i] != "->":
+            raise ValueError("Expected '->' in FD.")
+        i += 1  # past '->'
+        
+        # Parse RHS (comma-separated attributes)
+        rhs = []
+        while i < len(tokens) and tokens[i].upper() != "FD":
+            # Skip commas and parentheses, collect attribute names only
+            if tokens[i] != "," and tokens[i] != "(" and tokens[i] != ")":
+                rhs.append(tokens[i])
+            i += 1
+        
+        if not rhs:
+            raise ValueError("Empty right-hand side in FD.")
+        
+        fds.append((lhs, rhs))
+    
+    if not fds:
+        raise ValueError("No functional dependencies found.")
+    
+    ast = {
+        "type": "ANALYZE",
+        "table": table,
+        "fds": fds,
+    }
+    
+    if config.is_debug():
+        print()
+        print("➤ PARSER")
+        print(f"   └─ Operation Type : {ast['type']}")
+        print(f"   └─ Target Table   : {ast['table']}")
+        print("   └─ Functional Dependencies:")
+        for lhs, rhs in fds:
+            rhs_str = ", ".join(rhs)
+            print(f"       {lhs} → {rhs_str}")
+    
     return ast

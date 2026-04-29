@@ -3,6 +3,7 @@
 import os
 import re
 import config
+import index_manager
 
 DATA_DIR = "data"
 META_DIR = "metadata"
@@ -281,12 +282,63 @@ def select(table: str, columns: str | list[str] = "*",
                 return
 
         # 1. Load all rows
+        index_used = False
+        matching_line_numbers: set[int] = set()
+        
+        if (resolved_conditions and len(resolved_conditions) == 1 and 
+            resolved_conditions[0].get("logic") is None):  # Single simple condition
+            cond = resolved_conditions[0]
+            col_name = cond["column"]
+            operator = cond["operator"]
+            value = cond["value"]
+            
+            # Check if index exists for this column
+            if index_manager.index_exists(table, col_name):
+                if operator == "=":
+                    # Use hash index
+                    hash_index = index_manager.load_hash_index(table, col_name)
+                    if hash_index:
+                        matching_line_numbers = set(index_manager.search_hash(hash_index, value))
+                        index_used = True
+                        if config.is_debug():
+                            print()
+                            print("➤ INDEX MANAGER")
+                            print(f"   └─ Using HASH index on {col_name}")
+                            print(f"   └─ Matching rows: {len(matching_line_numbers)}")
+                
+                elif operator in (">", "<", ">=", "<="):
+                    # Use sorted index
+                    sorted_index = index_manager.load_sorted_index(table, col_name)
+                    if sorted_index:
+                        matching_line_numbers = set(index_manager.search_range(sorted_index, operator, value))
+                        index_used = True
+                        if config.is_debug():
+                            print()
+                            print("➤ INDEX MANAGER")
+                            print(f"   └─ Using SORTED index on {col_name}")
+                            print(f"   └─ Operator: {operator}")
+                            print(f"   └─ Matching rows: {len(matching_line_numbers)}")
+        
         all_rows: list[list[str]] = []
-        with open(tbl_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    all_rows.append(line.split(","))
+        if index_used and matching_line_numbers:
+            # Load only matching rows using index
+            with open(tbl_path, "r", encoding="utf-8") as f:
+                for line_num, line in enumerate(f):
+                    line = line.strip()
+                    if line and line_num in matching_line_numbers:
+                        all_rows.append(line.split(","))
+        else:
+            # Full table scan
+            if config.is_debug() and resolved_conditions:
+                print()
+                print("➤ INDEX MANAGER")
+                print(f"   └─ No index → Full Scan")
+            
+            with open(tbl_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        all_rows.append(line.split(","))
 
         # 2. Apply WHERE filtering
         if resolved_conditions:
@@ -508,12 +560,63 @@ def select(table: str, columns: str | list[str] = "*",
             print("   └─ Mode            : Read (Aggregate)")
 
         # Read all rows
+        index_used = False
+        matching_line_numbers: set[int] = set()
+        
+        if (resolved_conditions and len(resolved_conditions) == 1 and 
+            resolved_conditions[0].get("logic") is None):  # Single simple condition
+            cond = resolved_conditions[0]
+            col_name = cond["column"]
+            operator = cond["operator"]
+            value = cond["value"]
+            
+            # Check if index exists for this column
+            if index_manager.index_exists(table, col_name):
+                if operator == "=":
+                    # Use hash index
+                    hash_index = index_manager.load_hash_index(table, col_name)
+                    if hash_index:
+                        matching_line_numbers = set(index_manager.search_hash(hash_index, value))
+                        index_used = True
+                        if config.is_debug():
+                            print()
+                            print("➤ INDEX MANAGER")
+                            print(f"   └─ Using HASH index on {col_name}")
+                            print(f"   └─ Matching rows: {len(matching_line_numbers)}")
+                
+                elif operator in (">", "<", ">=", "<="):
+                    # Use sorted index
+                    sorted_index = index_manager.load_sorted_index(table, col_name)
+                    if sorted_index:
+                        matching_line_numbers = set(index_manager.search_range(sorted_index, operator, value))
+                        index_used = True
+                        if config.is_debug():
+                            print()
+                            print("➤ INDEX MANAGER")
+                            print(f"   └─ Using SORTED index on {col_name}")
+                            print(f"   └─ Operator: {operator}")
+                            print(f"   └─ Matching rows: {len(matching_line_numbers)}")
+        
         all_rows: list[list[str]] = []
-        with open(tbl_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    all_rows.append(line.split(","))
+        if index_used and matching_line_numbers:
+            # Load only matching rows using index
+            with open(tbl_path, "r", encoding="utf-8") as f:
+                for line_num, line in enumerate(f):
+                    line = line.strip()
+                    if line and line_num in matching_line_numbers:
+                        all_rows.append(line.split(","))
+        else:
+            # Full table scan
+            if config.is_debug() and resolved_conditions:
+                print()
+                print("➤ INDEX MANAGER")
+                print(f"   └─ No index → Full Scan")
+            
+            with open(tbl_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        all_rows.append(line.split(","))
 
         # Filter
         if resolved_conditions:
@@ -623,13 +726,65 @@ def select(table: str, columns: str | list[str] = "*",
         cols_display = "*" if columns == "*" else ", ".join(projected_names)
         print(f"   └─ Columns         : {cols_display}")
 
-    # Read all rows
+    # ── Try to use index if a simple WHERE condition exists ──
+    index_used = False
+    matching_line_numbers: set[int] = set()
+    
+    if (resolved_conditions and len(resolved_conditions) == 1 and 
+        resolved_conditions[0].get("logic") is None):  # Single simple condition
+        cond = resolved_conditions[0]
+        col_name = cond["column"]
+        operator = cond["operator"]
+        value = cond["value"]
+        
+        # Check if index exists for this column
+        if index_manager.index_exists(table, col_name):
+            if operator == "=":
+                # Use hash index
+                hash_index = index_manager.load_hash_index(table, col_name)
+                if hash_index:
+                    matching_line_numbers = set(index_manager.search_hash(hash_index, value))
+                    index_used = True
+                    if config.is_debug():
+                        print()
+                        print("➤ INDEX MANAGER")
+                        print(f"   └─ Using HASH index on {col_name}")
+                        print(f"   └─ Matching rows: {len(matching_line_numbers)}")
+            
+            elif operator in (">", "<", ">=", "<="):
+                # Use sorted index
+                sorted_index = index_manager.load_sorted_index(table, col_name)
+                if sorted_index:
+                    matching_line_numbers = set(index_manager.search_range(sorted_index, operator, value))
+                    index_used = True
+                    if config.is_debug():
+                        print()
+                        print("➤ INDEX MANAGER")
+                        print(f"   └─ Using SORTED index on {col_name}")
+                        print(f"   └─ Operator: {operator}")
+                        print(f"   └─ Matching rows: {len(matching_line_numbers)}")
+
+    # Read rows (either indexed or full scan)
     all_rows: list[list[str]] = []
-    with open(tbl_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                all_rows.append(line.split(","))
+    if index_used and matching_line_numbers:
+        # Load only matching rows using index
+        with open(tbl_path, "r", encoding="utf-8") as f:
+            for line_num, line in enumerate(f):
+                line = line.strip()
+                if line and line_num in matching_line_numbers:
+                    all_rows.append(line.split(","))
+    else:
+        # Full table scan
+        if config.is_debug() and resolved_conditions:
+            print()
+            print("➤ INDEX MANAGER")
+            print(f"   └─ No index → Full Scan")
+        
+        with open(tbl_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    all_rows.append(line.split(","))
 
     # ── Filter rows ──
     if resolved_conditions:
@@ -724,6 +879,34 @@ def select(table: str, columns: str | list[str] = "*",
         )
         print(line)
     print()
+
+
+# ── INDEX MANAGEMENT ──────────────────────────────────────────────────
+
+def _rebuild_indexes_for_table(table: str) -> None:
+    """Rebuild all existing indexes for a table.
+    
+    This function is called after INSERT, UPDATE, or DELETE operations
+    to keep indexes in sync with the data file.
+    """
+    import os
+    import glob
+    
+    # Find all indexes for this table
+    index_dir = "index"
+    pattern = os.path.join(index_dir, f"{table}_*.hash")
+    
+    # Get all hash index files for this table
+    hash_files = glob.glob(pattern)
+    
+    for hash_file in hash_files:
+        # Extract column name from filename: table_column.hash
+        filename = os.path.basename(hash_file)
+        # Format: {table}_{column}.hash
+        col_name = filename[len(table) + 1:-5]  # Remove "table_" prefix and ".hash" suffix
+        
+        # Rebuild the index for this column
+        index_manager.create_index(table, col_name)
 
 
 # ── helpers ───────────────────────────────────────────────────────────
@@ -1016,6 +1199,9 @@ def insert(table: str, insert_columns: list[str] | None,
     else:
         print("Row(s) Inserted Successfully")
 
+    # Rebuild indexes for this table
+    _rebuild_indexes_for_table(table)
+
 
 # ── UPDATE ────────────────────────────────────────────────────────────
 
@@ -1157,6 +1343,9 @@ def update(table: str, set_clauses: list[dict],
     else:
         print("Row(s) Updated Successfully")
 
+    # Rebuild indexes for this table
+    _rebuild_indexes_for_table(table)
+
 
 # ── DELETE ────────────────────────────────────────────────────────────
 
@@ -1272,6 +1461,9 @@ def delete(table: str, where_conditions: list[dict] | None = None) -> None:
         print("════════════════════════════════════════════════════════════")
     else:
         print("Row(s) Deleted Successfully")
+
+    # Rebuild indexes for this table
+    _rebuild_indexes_for_table(table)
 
 
 # ── ALTER TABLE ───────────────────────────────────────────────────────

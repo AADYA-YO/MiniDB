@@ -2,6 +2,7 @@
 
 import config
 import storage
+import index_manager
 
 
 def execute(ast: dict) -> None:
@@ -9,12 +10,14 @@ def execute(ast: dict) -> None:
 
     Currently supports:
         CREATE — delegates to storage.create_table(table, columns)
+        CREATE_INDEX — delegates to index_manager.create_index(table, column)
         DROP   — delegates to storage.drop_table(table)
         SELECT — delegates to storage.select(table, ...)
         UPDATE — delegates to storage.update(table, ...)
         DELETE — delegates to storage.delete(table, ...)
         TRUNCATE — delegates to storage.truncate(table)
         INSERT — delegates to storage.insert(table, values)
+        ANALYZE — delegates to normalization.analyzer.analyze_schema(table, fds)
 
     Mode behaviour:
         DEBUG  — full verbose educational trace
@@ -25,6 +28,8 @@ def execute(ast: dict) -> None:
 
     if op == "CREATE":
         _exec_create(ast)
+    elif op == "CREATE_INDEX":
+        _exec_create_index(ast)
     elif op == "DROP":
         _exec_drop(ast)
     elif op == "SELECT":
@@ -39,6 +44,8 @@ def execute(ast: dict) -> None:
         _exec_insert(ast)
     elif op == "ALTER":
         _exec_alter(ast)
+    elif op == "ANALYZE":
+        _exec_analyze(ast)
     else:
         raise ValueError(f"Unsupported operation: {op}")
 
@@ -96,6 +103,32 @@ def _exec_create(ast: dict) -> None:
     _emit_pipeline_trace("CREATE")
 
     storage.create_table(table, columns)
+
+
+# ── CREATE INDEX ──────────────────────────────────────────────────────
+
+def _exec_create_index(ast: dict) -> None:
+    """Handle CREATE INDEX by forwarding to the index manager."""
+    table = ast["table"]
+    column = ast["column"]
+
+    _emit_pipeline_trace("CREATE_INDEX")
+
+    if config.is_debug():
+        print()
+        print("➤ INDEX MANAGER")
+        print(f"   └─ Creating index for {table}.{column}")
+
+    index_manager.create_index(table, column)
+
+    if config.is_debug():
+        print()
+        print("FINAL RESULT")
+        print("────────────────────────────────────────────────────────────")
+        print(f"✅ Index Created Successfully on {table}({column})")
+        print("════════════════════════════════════════════════════════════")
+    else:
+        print(f"Index Created Successfully on {table}({column})")
 
 
 # ── DROP TABLE ────────────────────────────────────────────────────────
@@ -187,3 +220,16 @@ def _exec_alter(ast: dict) -> None:
     _emit_pipeline_trace("ALTER")
 
     storage.alter(table, operations)
+
+
+# ── ANALYZE (SCHEMA NORMALIZATION) ────────────────────────────────────
+
+def _exec_analyze(ast: dict) -> None:
+    """Handle ANALYZE by forwarding to the normalization analyzer."""
+    table = ast["table"]
+    fds = ast["fds"]
+
+    _emit_pipeline_trace("ANALYZE")
+
+    from normalization.analyzer import analyze_schema
+    analyze_schema(table, fds)

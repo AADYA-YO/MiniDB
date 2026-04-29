@@ -5,9 +5,9 @@ import config
 
 # Regex pattern: matches double-quoted strings as a single token,
 # parentheses, commas, semicolons, comparison operators (<=, >=, !=,
-# <, >, =), '*', and contiguous non-whitespace words.
+# <, >, =), arrow (->), '*', and contiguous non-whitespace words.
 _TOKEN_PATTERN = re.compile(
-    r"""("(?:[^"\\]|\\.)*"|\(|\)|,|;|<=|>=|!=|<|>|=|\*|[^\s(),;=<>!*"]+)""",
+    r"""("(?:[^"\\]|\\.)*"|->|\(|\)|,|;|<=|>=|!=|<|>|=|\*|[^-\s(),;=<>!*"]+)""",
     re.IGNORECASE,
 )
 

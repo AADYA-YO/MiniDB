@@ -1,147 +1,457 @@
-# MiniDB
+# 🚀 MiniDB — Educational Relational Database System
 
-MiniDB is a small, educational Python-based mini database engine designed to demonstrate parsing, storage, and query execution concepts. It's lightweight and intended for learning, experimentation, and small local datasets.
+MiniDB is a **file-based relational database management system built from scratch** to demonstrate how a DBMS works internally.
+It supports SQL-like queries along with advanced concepts like **hybrid indexing, schema analysis, normalization checks, and anomaly detection**.
 
-**Key features**
-- Simple SQL-like parsing and execution pipeline
-- Pluggable storage and tokenizer components
-- Visualizer for inspecting internal structures
-- Data and metadata stored in the `data/` and `metadata/` directories (ignored from Git)
+---
 
-## Requirements
-- Python 3.10+ (uses `X | Y` union type syntax)
-- No external dependencies required
+# 🎯 Objective
 
-## Quick start
-1. Clone the repository:
+Traditional lightweight databases support only basic CRUD operations and hide internal mechanisms.
 
-```powershell
-git clone https://github.com/AADYA-YO/MiniDB.git
-cd MiniDB
-```
+MiniDB aims to:
 
-2. Run the interactive CLI:
+* Demonstrate **internal DBMS workflow**
+* Provide **SQL-like functionality**
+* Analyze **schema design using Functional Dependencies**
+* Detect **normalization issues and anomalies**
+* Implement **basic query optimization using indexing**
 
-```powershell
+---
+
+# ⚙️ How to Run
+
+## 🔧 Requirements
+
+* Python 3.x
+
+## ▶️ Start MiniDB
+
+```bash
 python minidb.py
 ```
 
-## Supported SQL
+You will see:
 
-### DDL (Data Definition)
-
-```sql
-CREATE TABLE employees (id INT, name VARCHAR(100), department VARCHAR(50), salary INT);
-DROP TABLE employees;
-TRUNCATE TABLE employees;
-ALTER TABLE employees ADD bonus INT;
-ALTER TABLE employees DROP COLUMN bonus;
-ALTER TABLE employees MODIFY salary FLOAT;
-ALTER TABLE employees RENAME COLUMN dept TO department;
-ALTER TABLE employees RENAME TO staff;
+```
+minidb>
 ```
 
-### DML (Data Manipulation)
+---
+
+## 🔁 Execution Modes
+
+```sql
+SET MODE NORMAL;
+SET MODE DEBUG;
+SET MODE VISUAL;
+```
+
+| Mode   | Description                     |
+| ------ | ------------------------------- |
+| NORMAL | Standard DB output              |
+| DEBUG  | Step-by-step internal execution |
+| VISUAL | Pipeline visualization          |
+
+---
+
+# 🏗️ System Architecture
+
+```
+USER QUERY
+   ↓
+TOKENIZER → PARSER → EXECUTOR → STORAGE ENGINE → FILE SYSTEM
+```
+
+---
+
+# 📂 Project Structure
+
+```
+MiniDB/
+│
+├── minidb.py
+├── config.py
+├── tokenizer.py
+├── parser.py
+├── executor.py
+├── storage.py
+├── index_manager.py
+│
+├── normalization/
+│   └── analyzer.py
+│
+├── data/
+├── metadata/
+├── index/
+```
+
+---
+
+# 🧩 Supported SQL Commands
+
+---
+
+## 🟢 1. CREATE TABLE
+
+```sql
+CREATE TABLE employees (
+    id INT,
+    name VARCHAR(50),
+    department VARCHAR(30),
+    salary FLOAT
+);
+```
+
+---
+
+## 🟢 2. INSERT
+
+### Single Row
 
 ```sql
 INSERT INTO employees VALUES (1, "Arjun", "HR", 30000);
-INSERT INTO employees (id, name) VALUES (2, "Meera");
-INSERT INTO employees VALUES (3, "Ravi", "Finance", 45000), (4, "Anita", "IT", 60000);
-
-UPDATE employees SET salary = 50000 WHERE id = 1;
-UPDATE employees SET department = "IT", salary = 55000 WHERE name = "Ravi";
-
-DELETE FROM employees WHERE id = 3;
-DELETE FROM employees;
 ```
 
-### SELECT Queries
+### Multi-row
 
 ```sql
--- Basic
+INSERT INTO employees VALUES
+(2, "Meera", "IT", 50000),
+(3, "Ravi", "Finance", 45000);
+```
+
+### Column-based
+
+```sql
+INSERT INTO employees (id, name, salary, department) VALUES
+(4, "Anita", 60000, "IT");
+```
+
+---
+
+## 🟢 3. SELECT
+
+```sql
 SELECT * FROM employees;
 SELECT name, salary FROM employees;
-
--- WHERE filtering (=, !=, >, <, >=, <=, AND, OR)
-SELECT * FROM employees WHERE salary > 40000;
-SELECT * FROM employees WHERE department = "IT" AND salary > 50000;
-
--- ORDER BY (single or multi-column, ASC/DESC)
-SELECT name, salary FROM employees ORDER BY salary DESC;
-SELECT * FROM employees ORDER BY department ASC, salary DESC;
-
--- Aggregate functions (COUNT, SUM, AVG, MIN, MAX)
-SELECT COUNT(*) FROM employees;
-SELECT SUM(salary) FROM employees;
-SELECT AVG(salary) FROM employees WHERE department = "IT";
 ```
 
-### GROUP BY, HAVING & Aliases
+---
+
+## 🟢 4. WHERE Conditions
 
 ```sql
--- GROUP BY with aggregates
-SELECT department, COUNT(*) FROM employees GROUP BY department;
-SELECT department, AVG(salary) FROM employees GROUP BY department;
-SELECT department, SUM(salary), COUNT(*) FROM employees GROUP BY department;
-
--- WHERE + GROUP BY (WHERE runs before grouping)
-SELECT department, COUNT(*) FROM employees WHERE salary > 40000 GROUP BY department;
-
--- HAVING (filters after aggregation)
-SELECT department, COUNT(*) FROM employees GROUP BY department HAVING COUNT(*) > 1;
-
--- AS aliases
-SELECT department, SUM(salary) AS total FROM employees GROUP BY department;
-
--- ORDER BY with aliases, aggregates, or multiple columns
-SELECT department, SUM(salary) AS total FROM employees GROUP BY department ORDER BY total DESC;
-SELECT department, SUM(salary) AS total FROM employees GROUP BY department ORDER BY total DESC, department ASC;
-SELECT department, COUNT(*) FROM employees GROUP BY department ORDER BY COUNT(*) DESC;
-
--- Validation: non-grouped, non-aggregate column → error
-SELECT department, salary FROM employees GROUP BY department;
--- ERROR: Column 'salary' must appear in GROUP BY or be aggregated.
+SELECT * FROM employees WHERE salary > 40000;
+SELECT * FROM employees WHERE department = "IT" AND salary > 30000;
+SELECT * FROM employees WHERE department = "HR" OR salary > 50000;
 ```
 
-### Execution Order
-```
-1. FROM        → load table
-2. WHERE       → filter rows
-3. GROUP BY    → group rows
-4. Aggregates  → compute COUNT, SUM, AVG, MIN, MAX per group
-5. HAVING      → filter groups
-6. SELECT      → project columns / aliases
-7. ORDER BY    → sort result
+---
+
+## 🟢 5. ORDER BY
+
+```sql
+SELECT * FROM employees ORDER BY salary DESC;
+SELECT * FROM employees ORDER BY department ASC, salary DESC;
 ```
 
-## Project layout
-| File | Purpose |
-|------|---------|
-| `minidb.py` | Interactive CLI / main entrypoint |
-| `tokenizer.py` | Lexical analysis — splits SQL into tokens |
-| `parser.py` | Parses tokens into an AST dict |
-| `executor.py` | Routes AST to the storage engine |
-| `storage.py` | File-based storage engine (read/write `.tbl` files) |
-| `visualizer.py` | Debug pipeline visualizer |
-| `config.py` | Runtime mode config (NORMAL / DEBUG / VISUAL) |
-| `data/` | Runtime table data files (`.tbl`, gitignored) |
-| `metadata/` | Table schema files (`.meta`, gitignored) |
+### Using Alias
 
-## Modes
-MiniDB supports three runtime modes controlled via `config.py`:
+```sql
+SELECT department, SUM(salary) AS total
+FROM employees
+GROUP BY department
+ORDER BY total DESC;
+```
 
-- **NORMAL** — clean output only
-- **DEBUG** — full educational trace showing tokenizer → parser → executor → storage → file system pipeline
-- **VISUAL** — ASCII box diagram of the pipeline
+---
 
-## Development
-- Follow the coding style already used in the repository.
-- Run unit tests (if present) using your chosen test runner (e.g., `pytest`).
+## 🟢 6. UPDATE
 
-## Contributing
-- Fork the repo, create a feature branch, add tests for new behavior, and open a pull request describing your changes.
+```sql
+UPDATE employees
+SET salary = 70000
+WHERE id = 2;
 
-## License
-All rights reserved.
+UPDATE employees
+SET department = "Management", salary = 80000
+WHERE id = 3;
+```
 
+---
 
+## 🟢 7. DELETE
+
+```sql
+DELETE FROM employees WHERE id = 2;
+DELETE FROM employees WHERE salary < 30000;
+```
+
+---
+
+## 🟢 8. TRUNCATE
+
+```sql
+TRUNCATE TABLE employees;
+```
+
+---
+
+## 🟢 9. DROP TABLE
+
+```sql
+DROP TABLE employees;
+```
+
+---
+
+## 🟢 10. ALTER TABLE
+
+```sql
+ALTER TABLE employees ADD age INT;
+
+ALTER TABLE employees DROP COLUMN age;
+
+ALTER TABLE employees MODIFY salary BIGINT;
+
+ALTER TABLE employees RENAME COLUMN department TO dept;
+
+ALTER TABLE employees RENAME TO staff;
+
+ALTER TABLE employees
+ADD phone VARCHAR(15),
+ADD city VARCHAR(50);
+```
+
+---
+
+## 🟢 11. AGGREGATE FUNCTIONS
+
+```sql
+SELECT COUNT(*) FROM employees;
+SELECT SUM(salary) FROM employees;
+SELECT AVG(salary) FROM employees;
+SELECT MIN(salary) FROM employees;
+SELECT MAX(salary) FROM employees;
+```
+
+---
+
+## 🟢 12. GROUP BY + HAVING
+
+```sql
+SELECT department, COUNT(*)
+FROM employees
+GROUP BY department;
+
+SELECT department, SUM(salary)
+FROM employees
+GROUP BY department
+HAVING SUM(salary) > 50000;
+```
+
+---
+
+## 🟢 13. INDEXING (Hybrid Indexing ⚡)
+
+```sql
+CREATE INDEX ON employees (salary);
+```
+
+### Index Selection Logic
+
+| Query Type      | Index Used   |
+| --------------- | ------------ |
+| `=`             | Hash Index   |
+| `<, >, BETWEEN` | Sorted Index |
+| Others          | Full Scan    |
+
+---
+
+## 🟢 14. ANALYZE (Normalization + Anomaly Detection)
+
+```sql
+ANALYZE employees
+FD id -> name, department
+FD department -> manager;
+```
+
+---
+
+# 🧠 Normalization Analyzer
+
+MiniDB includes a **Schema Analysis Module** that evaluates database design using **Functional Dependencies (FDs)**.
+
+---
+
+## ⚙️ How It Works
+
+### 1️⃣ Reads Schema
+
+From metadata file:
+
+```
+[id, name, department, manager]
+```
+
+---
+
+### 2️⃣ Processes Functional Dependencies
+
+```
+id → name, department  
+department → manager
+```
+
+---
+
+### 3️⃣ Finds Candidate Keys
+
+Using closure algorithm:
+
+```
+{id}+ = all attributes
+```
+
+👉 Candidate Key = `id`
+
+---
+
+### 4️⃣ Checks 2NF
+
+Detects partial dependencies:
+
+```
+(part of key) → non-key
+```
+
+---
+
+### 5️⃣ Checks 3NF
+
+Detects transitive dependencies:
+
+```
+non-key → non-key
+```
+
+---
+
+### ⚡ Optimization
+
+If 2NF is violated:
+
+```
+3NF is automatically marked as violated
+```
+
+---
+
+### 6️⃣ Detects Anomalies
+
+* Insertion Anomaly
+* Update Anomaly
+* Deletion Anomaly
+
+---
+
+## 📊 Example Output
+
+```
+Candidate Key(s): id
+
+2NF: OK
+
+3NF: Violated
+Reason: 2NF is violated
+
+Anomalies:
+- Insertion Anomaly
+- Update Anomaly
+- Deletion Anomaly
+```
+
+---
+
+## 🧠 Key Characteristics
+
+* Schema-level analysis (no data scanning)
+* Based on Functional Dependencies
+* Detects structural design flaws
+* Helps improve database design
+
+---
+
+# ⚡ Hybrid Indexing
+
+MiniDB uses:
+
+* **Hash Index** → Fast equality search
+* **Sorted Index** → Efficient range queries
+
+👉 Automatically selects best index at runtime.
+
+---
+
+# 🧠 Features
+
+* SQL-like query engine
+* Multi-row INSERT
+* Column-based INSERT
+* WHERE with AND/OR
+* ORDER BY (multi + alias)
+* GROUP BY + HAVING
+* Aggregate functions
+* ALTER TABLE support
+* NULL handling
+* Primary key enforcement
+* Hybrid indexing
+* Schema analysis & anomaly detection
+* Debug & visualization modes
+
+---
+
+# ⚠️ Limitations
+
+* No JOIN support
+* No transactions
+* No concurrency control
+* No foreign keys
+* Single-table queries only
+
+---
+
+# 🚀 Future Enhancements
+
+* JOIN implementation
+* BCNF normalization
+* Query optimizer
+* B+ Tree indexing
+* Transaction support
+* Visualization UI
+
+---
+
+# 🎓 Learning Outcome
+
+MiniDB demonstrates:
+
+* Query parsing & execution
+* Indexing strategies
+* Functional dependency analysis
+* Normalization concepts
+* Internal DBMS workflow
+
+---
+
+# 👩‍💻 Author
+
+Developed as a DBMS mini project to bridge theory and practical implementation.
+
+---
+
+# ⭐ Final Note
+
+> MiniDB is not just a database —
+> it is a **learning system that exposes how a real DBMS works internally**.
